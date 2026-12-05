@@ -31,7 +31,7 @@ import requests
 import threading
 
 import mylar
-from mylar import logger, filers, helpers, db, mb, cv, parseit, filechecker, search, updater, moveit, comicbookdb, series_metadata
+from mylar import logger, filers, helpers, db, mb, cv, parseit, filechecker, search, updater, moveit, comicbookdb, series_metadata, series_folder
 
 
 def is_exists(comicid):
@@ -359,39 +359,17 @@ def addComictoDB(comicid, mismatch=None, pullupd=None, imported=None, ogcname=No
     else:
         comsubpath = comlocation.replace(mylar.CONFIG.DESTINATION_DIR, '').strip()
 
-        #check for year change and rename the folder to the corrected year...
-        if comic['ComicYear'] == '2099' and SeriesYear:
-            badyears = [i.start() for i in re.finditer('2099', comlocation)]
-            num_bad = len(badyears)
-            if num_bad == 1:
-                new_location = re.sub('2099', SeriesYear, comlocation)
-                dir_rename = True
-            elif num_bad > 1:
-                #assume right-most is the year cause anything else isn't very smart anyways...
-                new_location = comlocation[:badyears[num_bad-1]] + SeriesYear + comlocation[badyears[num_bad-1]+1:]
-                dir_rename = True
-
-        if dir_rename and all([new_location != comlocation, os.path.isdir(comlocation)]):
-            logger.fdebug('Attempting to rename existing location [%s]' % (comlocation))
-            try:
-                # make sure 2 levels up in strucure exist
-                if not os.path.exists(os.path.split ( os.path.split(new_location)[0] ) [0] ):
-                    logger.fdebug('making directory: %s' % os.path.split(os.path.split(new_location)[0])[0])
-                    os.mkdir(os.path.split(os.path.split(new_location)[0])[0])
-                # make sure parent directory exists
-                if not os.path.exists(os.path.split(new_location)[0]):
-                    logger.fdebug('making directory: %s' % os.path.split(new_location)[0])
-                    os.mkdir(os.path.split(new_location)[0])
-                logger.info('Renaming directory: %s --> %s' % (comlocation,new_location))
-                shutil.move(comlocation, new_location)
-            except Exception as e:
-                if 'No such file or directory' in e:
-                    if mylar.CONFIG.CREATE_FOLDERS:
-                        checkdirectory = filechecker.validateAndCreateDirectory(new_location, True)
-                        if not checkdirectory:
-                            logger.warn('Error trying to validate/create directory. Aborting this process at this time.')
-                else:
-                    logger.warn('Unable to rename existing directory: %s' % e)
+        # Move the folder when this refresh changes the year, or once a 2099 placeholder gets a real year
+        if dbcomic is not None:
+            space = mylar.CONFIG.REPLACE_CHAR if mylar.CONFIG.REPLACE_SPACES else ' '
+            new_location = series_folder.year_move_target(
+                comlocation, mylar.CONFIG.DESTINATION_DIR, mylar.CONFIG.FOLDER_FORMAT or '$Series ($Year)',
+                dbcomic['ComicYear'], SeriesYear, space)
+            if new_location is not None:
+                moved = series_folder.move_series_folder(comlocation, new_location)
+                if moved is not None:
+                    comlocation = moved
+                    comsubpath = comlocation.replace(mylar.CONFIG.DESTINATION_DIR, '').strip()
 
     #moved this out of the above loop so it will chk for existance of comlocation in case moved
     #if it doesn't exist - create it (otherwise will bugger up later on)
