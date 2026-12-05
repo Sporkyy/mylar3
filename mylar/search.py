@@ -28,6 +28,7 @@ from mylar import (
     auth32p,
     sabnzbd,
     nzbget,
+    nzbfile,
     search_filer,
     getcomics,
     downloaders,
@@ -3151,11 +3152,18 @@ def searcher(
                 nzbname = nzbname + '.nzb'
             nzbpath = os.path.join(mylar.CONFIG.CACHE_DIR, nzbname)
 
+            # Indexer errors come with a filename too, so check before saving
+            nzb_content = r.content
+            problem = nzbfile.nzb_problem(r.status_code, nzb_content)
+            if problem is not None:
+                logger.warn(
+                    'Not sending %s: the indexer did not return an NZB (%s)'
+                    % (nzbname, problem)
+                )
+                return "sab-fail"
+
             with open(nzbpath, 'wb') as f:
-                for chunk in r.iter_content(chunk_size=1024):
-                    if chunk:  # filter out keep-alive new chunks
-                        f.write(chunk)
-                        f.flush()
+                f.write(nzb_content)
 
     # blackhole
     sent_to = None
@@ -3646,6 +3654,10 @@ def searcher(
                     'Could not Successfully submit on-grab script as requested.'
                     ' Please check logs...'
                 )
+
+        # SABnzbd has its own copy now, and the on-snatch script has finished
+        if mylar.USE_SABNZBD and not mylar.USE_NZBGET:
+            nzbfile.remove_cached_nzb(nzbpath)
 
     # nzbid, nzbname, sent_to
     nzbname = re.sub('.nzb', '', nzbname).strip()
