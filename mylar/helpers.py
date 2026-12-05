@@ -42,6 +42,7 @@ from io import StringIO
 from apscheduler.triggers.interval import IntervalTrigger
 from PIL import Image
 from pathlib import Path
+from threading import Lock
 
 import zipfile
 from lib.rarfile import rarfile
@@ -591,81 +592,57 @@ def remove_apikey(payd, key):
 
     return payd
 
-def ComicSort(comicorder=None, sequence=None, imported=None):
-    if sequence:
-        # if it's on startup, load the sql into a tuple for use to avoid record-locking
-        i = 0
-        #import db
-        myDB = db.DBConnection()
-        comicsort = myDB.select("SELECT * FROM comics ORDER BY ComicSortName COLLATE NOCASE")
-        comicorderlist = []
-        comicorder = {}
-        comicidlist = []
-        if sequence == 'update':
-            mylar.COMICSORT['SortOrder'] = None
-            mylar.COMICSORT['LastOrderNo'] = None
-            mylar.COMICSORT['LastOrderID'] = None
-        for csort in comicsort:
-            if csort['ComicID'] is None: pass
-            if not csort['ComicID'] in comicidlist:
-                if sequence == 'startup':
-                    comicorderlist.append({
-                         'ComicID':             csort['ComicID'],
-                         'ComicOrder':           i
-                         })
-                elif sequence == 'update':
-                    comicorderlist.append({
-#                    mylar.COMICSORT['SortOrder'].append({
-                         'ComicID':             csort['ComicID'],
-                         'ComicOrder':           i
-                         })
+_comic_sort_lock = Lock()
 
-                comicidlist.append(csort['ComicID'])
-                i+=1
-        if sequence == 'startup':
-            if i == 0:
-                comicorder['SortOrder'] = ({'ComicID': '99999', 'ComicOrder': 1})
-                comicorder['LastOrderNo'] = 1
-                comicorder['LastOrderID'] = 99999
-            else:
-                comicorder['SortOrder'] = comicorderlist
-                comicorder['LastOrderNo'] = i -1
-                comicorder['LastOrderID'] = comicorder['SortOrder'][i -1]['ComicID']
-            if i < 0: i == 0
-            logger.info('Sucessfully ordered ' + str(i -1) + ' series in your watchlist.')
-            return comicorder
-        elif sequence == 'update':
-            mylar.COMICSORT['SortOrder'] = comicorderlist
-            #logger.fdebug('i: %s' % i)
-            if i == 0:
-                placemnt = 1
-            else:
-                placemnt = int(i -1)
-            try:
-                mylar.COMICSORT['LastOrderNo'] = placemnt
-                mylar.COMICSORT['LastOrderID'] = mylar.COMICSORT['SortOrder'][placemnt]['ComicID']
-            except Exception:
-                comicorder['SortOrder'] = ({'ComicID': '99999', 'ComicOrder': 1})
-                mylar.COMICSORT['LastOrderNo'] = 1
-                mylar.COMICSORT['LastOrderID'] = 99999
+
+def ComicSort(sequence=None, imported=None):
+    # Serialize database reads and publication across rebuilds
+    with _comic_sort_lock:
+        if not sequence:
+            # Temporary order for the new series while its details load
+            mylar.COMICSORT = {
+                'SortOrder': [{'ComicID': imported, 'ComicOrder': 999}],
+                'LastOrderNo': 999,
+                'LastOrderID': imported,
+            }
             return
-    else:
-        # for new series adds, we already know the comicid, so we set the sortorder to an abnormally high #
-        # we DO NOT write to the db to avoid record-locking.
-        # if we get 2 999's we're in trouble though.
-        sortedapp = []
-        if comicorder['LastOrderNo'] == '999':
-            lastorderval = int(comicorder['LastOrderNo']) + 1
-        else:
-            lastorderval = 999
-        sortedapp.append({
-             'ComicID':             imported,
-             'ComicOrder':           lastorderval
-             })
-        mylar.COMICSORT['SortOrder'] = sortedapp
-        mylar.COMICSORT['LastOrderNo'] = lastorderval
-        mylar.COMICSORT['LastOrderID'] = imported
-        return
+
+        myDB = db.DBConnection()
+        rows = myDB.select("SELECT ComicID FROM comics ORDER BY ComicSortName COLLATE NOCASE")
+        sort_order = []
+        seen_ids = set()
+        for row in rows:
+            comic_id = row['ComicID']
+            if comic_id not in seen_ids:
+                sort_order.append({'ComicID': comic_id, 'ComicOrder': len(sort_order)})
+                seen_ids.add(comic_id)
+
+        comic_order = {
+            'SortOrder': sort_order,
+            'LastOrderNo': len(sort_order) - 1 if sort_order else 1,
+            'LastOrderID': sort_order[-1]['ComicID'] if sort_order else 99999,
+        }
+        if sequence == 'startup':
+            logger.info('Successfully ordered ' + str(len(sort_order)) + ' series in your watchlist.')
+            return comic_order
+        if sequence == 'update':
+            mylar.COMICSORT = comic_order
+
+
+def comic_navigation(comic_id):
+    # Capture one order for the entire navigation lookup
+    sort_order = mylar.COMICSORT['SortOrder'] if mylar.COMICSORT else None
+    if not sort_order:
+        return {'Current': None, 'Previous': None, 'Next': None}
+
+    for index, series in enumerate(sort_order):
+        if series['ComicID'] == comic_id:
+            return {
+                'Current': comic_id,
+                'Previous': sort_order[index - 1]['ComicID'],
+                'Next': sort_order[(index + 1) % len(sort_order)]['ComicID'],
+            }
+    return {}
 
 def fullmonth(monthno):
     #simple numerical to worded month conversion....

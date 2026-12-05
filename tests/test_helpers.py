@@ -9,7 +9,11 @@ import socket
 import stun
 import platform
 import os
+import sqlite3
 import subprocess
+import time
+from concurrent.futures import ThreadPoolExecutor, TimeoutError
+from threading import Event
 
 @pytest.mark.parametrize("var,result", [(True, 'Checked'), (False, ''), (None, ''), (1, 'Checked'), (0, '')])
 @pytest.mark.unit
@@ -524,7 +528,6 @@ def test_issue_exception_list_pattern(monkeypatch):
 
 # TODO: helpers.py: Untested functions (mostly needing DB / service mocks)
 # rename_param
-# ComicSort
 # updateComicLocation
 # cleanhtml
 # checkthepub
@@ -589,3 +592,250 @@ def test_issue_exception_list_pattern(monkeypatch):
 # stupidchk
 # ThreadWithReturnValue class appears unused
 # date_conversion
+
+
+# MARK: ComicSort
+
+def make_comics_db(data_dir, names):
+    """Comics table with one row per name, in insertion order"""
+    conn = sqlite3.connect(os.path.join(data_dir, 'mylar.db'))
+    conn.execute('CREATE TABLE comics (ComicID TEXT UNIQUE, ComicName TEXT, ComicSortName TEXT)')
+    conn.executemany(
+        'INSERT INTO comics VALUES (?, ?, ?)',
+        [(str(1000 + i), name, name) for i, name in enumerate(names)],
+    )
+    conn.commit()
+    conn.close()
+
+
+@pytest.fixture
+def comics_db(tmp_path, monkeypatch):
+    # Point Mylar's database at a temporary folder
+    monkeypatch.setattr(mylar, 'DATA_DIR', str(tmp_path))
+    monkeypatch.setattr(mylar, 'COMICSORT', None)
+    # Mylar's logger needs a level outside a running app
+    monkeypatch.setattr(mylar, 'LOG_LEVEL', 0)
+    return tmp_path
+
+
+@pytest.mark.unit
+def test_comicsort_startup_orders_by_sort_name(comics_db):
+    make_comics_db(comics_db, ['beta', 'Alpha', 'gamma'])
+
+    result = helpers.ComicSort(sequence='startup')
+
+    assert result == {
+        'SortOrder': [
+            {'ComicID': '1001', 'ComicOrder': 0},
+            {'ComicID': '1000', 'ComicOrder': 1},
+            {'ComicID': '1002', 'ComicOrder': 2},
+        ],
+        'LastOrderNo': 2,
+        'LastOrderID': '1002',
+    }
+
+
+@pytest.mark.unit
+def test_comicsort_update_matches_startup(comics_db):
+    make_comics_db(comics_db, ['beta', 'Alpha', 'gamma'])
+    mylar.COMICSORT = helpers.ComicSort(sequence='startup')
+    expected = dict(mylar.COMICSORT)
+
+    helpers.ComicSort(sequence='update')
+
+    assert mylar.COMICSORT == expected
+
+
+@pytest.mark.unit
+def test_comicsort_update_with_empty_library(comics_db):
+    make_comics_db(comics_db, [])
+    mylar.COMICSORT = {'SortOrder': [{'ComicID': '1', 'ComicOrder': 0}], 'LastOrderNo': 0, 'LastOrderID': '1'}
+
+    helpers.ComicSort(sequence='update')
+
+    assert mylar.COMICSORT == {'SortOrder': [], 'LastOrderNo': 1, 'LastOrderID': 99999}
+
+
+@pytest.mark.unit
+def test_comicsort_update_keeps_old_order_visible_while_rebuilding(comics_db, monkeypatch):
+    make_comics_db(comics_db, ['beta', 'Alpha', 'gamma'])
+    mylar.COMICSORT = helpers.ComicSort(sequence='startup')
+    old_order = mylar.COMICSORT['SortOrder']
+    seen_during_rebuild = []
+
+    class WatchedRows(list):
+        # Record what a series page would see while the rows are processed
+        def __iter__(self):
+            seen_during_rebuild.append(dict(mylar.COMICSORT))
+            return super().__iter__()
+
+    real_select = mylar.db.DBConnection.select
+    monkeypatch.setattr(
+        mylar.db.DBConnection,
+        'select',
+        lambda self, *args, **kwargs: WatchedRows(real_select(self, *args, **kwargs)),
+    )
+
+    helpers.ComicSort(sequence='update')
+
+    assert seen_during_rebuild
+    for state in seen_during_rebuild:
+        assert state['SortOrder'] == old_order
+        assert state['LastOrderNo'] == 2
+        assert state['LastOrderID'] == '1002'
+
+
+@pytest.mark.unit
+def test_comic_navigation_uses_one_order_when_a_series_is_deleted(comics_db):
+    make_comics_db(comics_db, ['Alpha', 'Beta', 'Gamma'])
+    mylar.COMICSORT = helpers.ComicSort(sequence='startup')
+
+    class OrderReplacedOnRead(list):
+        def __iter__(self):
+            myDB = mylar.db.DBConnection()
+            myDB.action('DELETE FROM comics WHERE ComicID = ?', ['1000'])
+            helpers.ComicSort(sequence='update')
+            return super().__iter__()
+
+    mylar.COMICSORT['SortOrder'] = OrderReplacedOnRead(mylar.COMICSORT['SortOrder'])
+
+    assert helpers.comic_navigation('1002') == {
+        'Current': '1002', 'Previous': '1001', 'Next': '1000',
+    }
+    assert helpers.comic_navigation('1002') == {
+        'Current': '1002', 'Previous': '1001', 'Next': '1001',
+    }
+
+
+@pytest.mark.unit
+def test_comicsort_import_replaces_the_snapshot(comics_db):
+    make_comics_db(comics_db, ['Alpha'])
+    mylar.COMICSORT = helpers.ComicSort(sequence='startup')
+    previous = mylar.COMICSORT
+
+    helpers.ComicSort(imported='1001')
+
+    assert previous == {
+        'SortOrder': [{'ComicID': '1000', 'ComicOrder': 0}],
+        'LastOrderNo': 0,
+        'LastOrderID': '1000',
+    }
+    assert mylar.COMICSORT == {
+        'SortOrder': [{'ComicID': '1001', 'ComicOrder': 999}],
+        'LastOrderNo': 999,
+        'LastOrderID': '1001',
+    }
+    assert helpers.comic_navigation('1001') == {
+        'Current': '1001', 'Previous': '1001', 'Next': '1001',
+    }
+
+
+@pytest.mark.unit
+def test_comicsort_overlapping_updates_publish_in_read_order(comics_db, monkeypatch):
+    make_comics_db(comics_db, ['Alpha', 'Beta', 'Gamma'])
+    mylar.COMICSORT = helpers.ComicSort(sequence='startup')
+    myDB = mylar.db.DBConnection()
+    myDB.action('DELETE FROM comics WHERE ComicID = ?', ['1000'])
+
+    first_read = Event()
+    release_first = Event()
+    second_started = Event()
+    real_select = mylar.db.DBConnection.select
+
+    def pause_first_read(self, *args, **kwargs):
+        rows = real_select(self, *args, **kwargs)
+        if not first_read.is_set():
+            first_read.set()
+            assert release_first.wait(timeout=5)
+        return rows
+
+    def rebuild_again():
+        second_started.set()
+        helpers.ComicSort(sequence='update')
+
+    monkeypatch.setattr(mylar.db.DBConnection, 'select', pause_first_read)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(helpers.ComicSort, sequence='update')
+        try:
+            assert first_read.wait(timeout=5)
+            myDB.action('DELETE FROM comics WHERE ComicID = ?', ['1001'])
+            second = pool.submit(rebuild_again)
+            assert second_started.wait(timeout=5)
+            with pytest.raises(TimeoutError):
+                second.result(timeout=0.1)
+        finally:
+            release_first.set()
+        first.result(timeout=5)
+        second.result(timeout=5)
+
+    assert mylar.COMICSORT == {
+        'SortOrder': [{'ComicID': '1002', 'ComicOrder': 0}],
+        'LastOrderNo': 0,
+        'LastOrderID': '1002',
+    }
+
+
+@pytest.mark.unit
+def test_comicsort_startup_with_empty_library(comics_db):
+    make_comics_db(comics_db, [])
+
+    result = helpers.ComicSort(sequence='startup')
+
+    assert result == {'SortOrder': [], 'LastOrderNo': 1, 'LastOrderID': 99999}
+    mylar.COMICSORT = result
+    assert helpers.comic_navigation('1000') == {
+        'Current': None, 'Previous': None, 'Next': None,
+    }
+
+
+@pytest.mark.unit
+def test_comicsort_import_when_comicsort_is_none(comics_db):
+    assert mylar.COMICSORT is None
+
+    helpers.ComicSort(imported='1001')
+
+    assert mylar.COMICSORT == {
+        'SortOrder': [{'ComicID': '1001', 'ComicOrder': 999}],
+        'LastOrderNo': 999,
+        'LastOrderID': '1001',
+    }
+
+
+@pytest.mark.unit
+def test_comic_navigation_edge_cases(comics_db):
+    # None and empty SortOrder both return empty navigation fields
+    assert mylar.COMICSORT is None
+    assert helpers.comic_navigation('1000') == {
+        'Current': None, 'Previous': None, 'Next': None,
+    }
+
+    mylar.COMICSORT = {'SortOrder': [], 'LastOrderNo': 1, 'LastOrderID': 99999}
+    assert helpers.comic_navigation('1000') == {
+        'Current': None, 'Previous': None, 'Next': None,
+    }
+
+    make_comics_db(comics_db, ['Alpha', 'Beta', 'Gamma'])
+    mylar.COMICSORT = helpers.ComicSort(sequence='startup')
+
+    # First item wraps Previous to last; middle item links both neighbors; missing returns {}
+    assert helpers.comic_navigation('1000') == {
+        'Current': '1000', 'Previous': '1002', 'Next': '1001',
+    }
+    assert helpers.comic_navigation('1001') == {
+        'Current': '1001', 'Previous': '1000', 'Next': '1002',
+    }
+    assert helpers.comic_navigation('9999') == {}
+
+
+@pytest.mark.bench
+def test_comicsort_update_is_fast_for_large_libraries(comics_db):
+    make_comics_db(comics_db, ['Series %05d' % i for i in range(40000)])
+    mylar.COMICSORT = {'SortOrder': [], 'LastOrderNo': 1, 'LastOrderID': 99999}
+
+    start = time.perf_counter()
+    helpers.ComicSort(sequence='update')
+    elapsed = time.perf_counter() - start
+
+    assert len(mylar.COMICSORT['SortOrder']) == 40000
+    # Rebuilding took 5.5 to 7.5 seconds on an Apple silicon Mac before the fix
+    assert elapsed < 2

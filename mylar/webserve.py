@@ -706,46 +706,7 @@ class WebInterface(object):
                     pass
 
 
-        #let's cheat. :)
-        #comicskip = myDB.select('SELECT * from comics order by ComicSortName COLLATE NOCASE')
-        skipno = len(mylar.COMICSORT['SortOrder'])
-        lastno = mylar.COMICSORT['LastOrderNo']
-        lastid = mylar.COMICSORT['LastOrderID']
-        series = {}
-
-        if skipno == 0:
-            #it's a blank db, let's just null the values and go.
-            series['Current'] = None
-            series['Previous'] = None
-            series['Next'] = None
-        i = 0
-        try:
-            cskip = mylar.COMICSORT['SortOrder'][0]
-        except Exception:
-            series['Current'] = None
-            series['Previous'] = None
-            series['Next'] = None
-        else:
-            while (i < skipno):
-                cskip = mylar.COMICSORT['SortOrder'][i]
-                if cskip['ComicID'] == ComicID:
-                    cursortnum = cskip['ComicOrder']
-                    series['Current'] = cskip['ComicID']
-                    if cursortnum == 0:
-                        # if first record, set the Previous record to the LAST record.
-                        previous = lastid
-                    else:
-                        previous = mylar.COMICSORT['SortOrder'][i -1]['ComicID']
-
-                    # if last record, set the Next record to the FIRST record.
-                    if cursortnum == lastno:
-                        next = mylar.COMICSORT['SortOrder'][0]['ComicID']
-                    else:
-                        next = mylar.COMICSORT['SortOrder'][i +1]['ComicID']
-                    series['Previous'] = previous
-                    series['Next'] = next
-                    break
-                i+=1
+        series = helpers.comic_navigation(ComicID)
 
         if mylar.CONFIG.DEFAULT_DATES == 'store_date':
             default_dates = 'Show Store Date'

@@ -184,7 +184,7 @@ def addComictoDB(comicid, mismatch=None, pullupd=None, imported=None, ogcname=No
 
     #run the re-sortorder here in order to properly display the page
     if all([pullupd is None, calledfrom != 'maintenance']):
-        helpers.ComicSort(comicorder=mylar.COMICSORT, imported=comicid)
+        helpers.ComicSort(imported=comicid)
 
     # we need to lookup the info for the requested ComicID in full now
     comic = cv.getComic(comicid, 'comic', series=True)
@@ -804,7 +804,7 @@ def GCDimport(gcomicid, pullupd=None, imported=None, ogcname=None):
 
     #run the re-sortorder here in order to properly display the page
     if pullupd is None:
-        helpers.ComicSort(comicorder=mylar.COMICSORT, imported=gcomicid)
+        helpers.ComicSort(imported=gcomicid)
 
     if ComicName.startswith('The '):
         sortname = ComicName[4:]
